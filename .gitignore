@@ -5,3 +5,6 @@ dist-server/
 *.local
 !.env.example
 *.tsbuildinfo
+
+.vercel
+.env*

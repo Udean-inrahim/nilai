@@ -8,14 +8,13 @@ import { z } from 'zod'
 
 const app = express()
 const prisma = new PrismaClient()
-const port = Number(process.env.PORT ?? 4000)
 const jwtSecret = process.env.JWT_SECRET
 
 if (!jwtSecret || jwtSecret.length < 32) {
   throw new Error('JWT_SECRET wajib diisi dengan secret acak minimal 32 karakter.')
 }
 
-app.use(cors({ origin: process.env.CLIENT_ORIGIN ?? 'http://localhost:5173' }))
+app.use(cors({ origin: true }))
 app.use(express.json({ limit: '1mb' }))
 
 type AuthRequest = express.Request & { userId?: string }
@@ -75,11 +74,6 @@ const classSchema = z.object({
   academicYear: z.string().trim().min(1).max(20),
 })
 const subjectSchema = z.object({ name: z.string().trim().min(1).max(120), classId: idSchema })
-
-function parse<T extends z.ZodType>(schema: T, body: unknown): z.infer<T> | null {
-  const result = schema.safeParse(body)
-  return result.success ? result.data : null
-}
 
 function numberOrNull(value: Prisma.Decimal | null): number | null {
   return value === null ? null : Number(value)
@@ -141,18 +135,18 @@ app.get('/api/classes', ...asyncAuth, route(async (req, res) => {
 }))
 
 app.post('/api/classes', ...asyncAuth, route(async (req, res) => {
-  const body = parse(classSchema, req.body)
-  if (!body) return res.status(400).json({ error: 'Data kelas tidak valid.' })
-  const created = await prisma.schoolClass.create({ data: { ...body, teacherId: req.userId as string } })
+  const body = classSchema.safeParse(req.body)
+  if (!body.success) return res.status(400).json({ error: 'Data kelas tidak valid.' })
+  const created = await prisma.schoolClass.create({ data: { ...body.data, teacherId: req.userId as string } })
   return res.status(201).json({ data: created })
 }))
 
 app.put('/api/classes/:id', ...asyncAuth, route(async (req, res) => {
   const id = idSchema.safeParse(req.params.id)
-  const body = parse(classSchema, req.body)
-  if (!id.success || !body) return res.status(400).json({ error: 'ID atau data kelas tidak valid.' })
+  const body = classSchema.safeParse(req.body)
+  if (!id.success || !body.success) return res.status(400).json({ error: 'ID atau data kelas tidak valid.' })
   if (!(await ownedClass(id.data, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
-  const updated = await prisma.schoolClass.update({ where: { id: id.data }, data: body })
+  const updated = await prisma.schoolClass.update({ where: { id: id.data }, data: body.data })
   return res.json({ data: updated })
 }))
 
@@ -171,7 +165,7 @@ app.get('/api/students', ...asyncAuth, route(async (req, res) => {
   const search = typeof req.query.search === 'string' ? req.query.search.trim() : ''
   if (classId && !idSchema.safeParse(classId).success) return res.status(400).json({ error: 'ID kelas tidak valid.' })
   const students = await prisma.student.findMany({
-    where: { schoolClass: { teacherId: req.userId, ...(classId ? { id: classId } : {}) }, ...(search ? { OR: [{ name: { contains: search, mode: 'insensitive' } }, { nis: { contains: search, mode: 'insensitive' } }] } : {}) },
+    where: { teacherId: req.userId, ...(classId ? { classId } : {}), ...(search ? { OR: [{ name: { contains: search, mode: 'insensitive' } }, { nis: { contains: search, mode: 'insensitive' } }] } : {}) },
     include: { schoolClass: { select: { id: true, name: true, academicYear: true } } }, orderBy: [{ classId: 'asc' }, { name: 'asc' }],
   })
   return res.json({ data: students })
@@ -182,16 +176,16 @@ app.post('/api/students', ...asyncAuth, route(async (req, res) => {
   if (!result.success) return res.status(400).json({ error: 'Data siswa tidak valid.', details: result.error.flatten() })
   const body = result.data
   if (!(await ownedClass(body.classId, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
-  const duplicate = await prisma.student.findFirst({ where: { nis: body.nis, schoolClass: { teacherId: req.userId } } })
+  const duplicate = await prisma.student.findFirst({ where: { nis: body.nis, teacherId: req.userId } })
   if (duplicate) return res.status(409).json({ error: 'NIS sudah terdaftar di sekolah ini.' })
-  const created = await prisma.student.create({ data: { ...body, teacherId: req.userId as string } })
+  const created = await prisma.student.create({ data: { ...body, teacherId: req.userId as string }, include: { schoolClass: { select: { id: true, name: true, academicYear: true } } } })
   return res.status(201).json({ data: created })
 }))
 
 app.get('/api/students/:id', ...asyncAuth, route(async (req, res) => {
   const id = idSchema.safeParse(req.params.id)
   if (!id.success) return res.status(400).json({ error: 'ID siswa tidak valid.' })
-  const student = await prisma.student.findFirst({ where: { id: id.data, schoolClass: { teacherId: req.userId } }, include: { schoolClass: true, grades: { include: { subject: { include: { weights: true } } } } } })
+  const student = await prisma.student.findFirst({ where: { id: id.data, teacherId: req.userId }, include: { schoolClass: true, grades: { include: { subject: { include: { weights: true } } } } } })
   if (!student) return res.status(404).json({ error: 'Siswa tidak ditemukan.' })
   return res.json({ data: student })
 }))
@@ -201,19 +195,19 @@ app.put('/api/students/:id', ...asyncAuth, route(async (req, res) => {
   const result = studentSchema.safeParse(req.body)
   if (!id.success || !result.success) return res.status(400).json({ error: 'ID atau data siswa tidak valid.', details: result.success ? undefined : result.error.flatten() })
   const body = result.data
-  const current = await prisma.student.findFirst({ where: { id: id.data, schoolClass: { teacherId: req.userId } } })
+  const current = await prisma.student.findFirst({ where: { id: id.data, teacherId: req.userId } })
   if (!current) return res.status(404).json({ error: 'Siswa tidak ditemukan.' })
   if (!(await ownedClass(body.classId, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
   const duplicate = await prisma.student.findFirst({ where: { id: { not: current.id }, nis: body.nis, teacherId: req.userId } })
   if (duplicate) return res.status(409).json({ error: 'NIS sudah terdaftar di sekolah ini.' })
-  const updated = await prisma.student.update({ where: { id: current.id }, data: body })
+  const updated = await prisma.student.update({ where: { id: current.id }, data: body, include: { schoolClass: { select: { id: true, name: true, academicYear: true } } } })
   return res.json({ data: updated })
 }))
 
 app.delete('/api/students/:id', ...asyncAuth, route(async (req, res) => {
   const id = idSchema.safeParse(req.params.id)
   if (!id.success) return res.status(400).json({ error: 'ID siswa tidak valid.' })
-  const student = await prisma.student.findFirst({ where: { id: id.data, schoolClass: { teacherId: req.userId } } })
+  const student = await prisma.student.findFirst({ where: { id: id.data, teacherId: req.userId } })
   if (!student) return res.status(404).json({ error: 'Siswa tidak ditemukan.' })
   await prisma.student.delete({ where: { id: student.id } })
   return res.status(204).send()
@@ -227,20 +221,20 @@ app.get('/api/subjects', ...asyncAuth, route(async (req, res) => {
 }))
 
 app.post('/api/subjects', ...asyncAuth, route(async (req, res) => {
-  const body = parse(subjectSchema, req.body)
-  if (!body) return res.status(400).json({ error: 'Data mata pelajaran tidak valid.' })
-  if (!(await ownedClass(body.classId, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
-  const created = await prisma.subject.create({ data: { ...body, teacherId: req.userId as string, weights: { create: {} } }, include: { weights: true } })
+  const body = subjectSchema.safeParse(req.body)
+  if (!body.success) return res.status(400).json({ error: 'Data mata pelajaran tidak valid.' })
+  if (!(await ownedClass(body.data.classId, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
+  const created = await prisma.subject.create({ data: { ...body.data, teacherId: req.userId as string, weights: { create: {} } }, include: { weights: true, schoolClass: { select: { id: true, name: true, academicYear: true } } } })
   return res.status(201).json({ data: created })
 }))
 
 app.put('/api/subjects/:id', ...asyncAuth, route(async (req, res) => {
   const id = idSchema.safeParse(req.params.id)
-  const body = parse(subjectSchema, req.body)
-  if (!id.success || !body) return res.status(400).json({ error: 'ID atau data mata pelajaran tidak valid.' })
+  const body = subjectSchema.safeParse(req.body)
+  if (!id.success || !body.success) return res.status(400).json({ error: 'ID atau data mata pelajaran tidak valid.' })
   if (!(await ownedSubject(id.data, req.userId as string))) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' })
-  if (!(await ownedClass(body.classId, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
-  const updated = await prisma.subject.update({ where: { id: id.data }, data: body, include: { weights: true } })
+  if (!(await ownedClass(body.data.classId, req.userId as string))) return res.status(404).json({ error: 'Kelas tidak ditemukan.' })
+  const updated = await prisma.subject.update({ where: { id: id.data }, data: body.data, include: { weights: true, schoolClass: { select: { id: true, name: true, academicYear: true } } } })
   return res.json({ data: updated })
 }))
 
@@ -262,15 +256,15 @@ app.get('/api/weights/:subjectId', ...asyncAuth, route(async (req, res) => {
 
 app.put('/api/weights/:subjectId', ...asyncAuth, route(async (req, res) => {
   const id = idSchema.safeParse(req.params.subjectId)
-  const weights = parse(weightsSchema, req.body)
-  if (!id.success || !weights) return res.status(400).json({ error: 'Bobot harus berupa angka dan berjumlah tepat 100%.' })
+  const weights = weightsSchema.safeParse(req.body)
+  if (!id.success || !weights.success) return res.status(400).json({ error: 'Bobot harus berupa angka dan berjumlah tepat 100%.' })
   if (!(await ownedSubject(id.data, req.userId as string))) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' })
   const data = await prisma.$transaction(async (tx) => {
-    const saved = await tx.assessmentWeights.upsert({ where: { subjectId: id.data }, create: { subjectId: id.data, ...weights }, update: weights })
+    const saved = await tx.assessmentWeights.upsert({ where: { subjectId: id.data }, create: { subjectId: id.data, ...weights.data }, update: weights.data })
     const grades = await tx.grade.findMany({ where: { subjectId: id.data } })
     for (const grade of grades) {
       const scores = { assignmentScore: numberOrNull(grade.assignmentScore), midtermScore: numberOrNull(grade.midtermScore), finalExamScore: numberOrNull(grade.finalExamScore), attendanceScore: numberOrNull(grade.attendanceScore) }
-      const finalGrade = calcFinal(scores, weights)
+      const finalGrade = calcFinal(scores, weights.data)
       await tx.grade.update({ where: { id: grade.id }, data: { finalGrade, predicate: finalGrade === null ? null : getPredicate(finalGrade) } })
     }
     return saved
@@ -292,7 +286,7 @@ app.post('/api/grades', ...asyncAuth, route(async (req, res) => {
   if (!body.success) return res.status(400).json({ error: 'Data nilai harus berada pada rentang 0 sampai 100.', details: body.error.flatten() })
   const subject = await ownedSubject(body.data.subjectId, req.userId as string)
   if (!subject || !subject.weights) return res.status(404).json({ error: 'Mata pelajaran atau bobot tidak ditemukan.' })
-  const student = await prisma.student.findFirst({ where: { id: body.data.studentId, classId: subject.classId, schoolClass: { teacherId: req.userId } } })
+  const student = await prisma.student.findFirst({ where: { id: body.data.studentId, classId: subject.classId, teacherId: req.userId } })
   if (!student) return res.status(404).json({ error: 'Siswa tidak ditemukan pada kelas mata pelajaran ini.' })
   const scores = { assignmentScore: body.data.assignmentScore ?? null, midtermScore: body.data.midtermScore ?? null, finalExamScore: body.data.finalExamScore ?? null, attendanceScore: body.data.attendanceScore ?? null }
   const weights = { assignmentWeight: Number(subject.weights.assignmentWeight), midtermWeight: Number(subject.weights.midtermWeight), finalWeight: Number(subject.weights.finalWeight), attendanceWeight: Number(subject.weights.attendanceWeight) }
@@ -365,12 +359,4 @@ app.use((error: unknown, _req: express.Request, res: express.Response, _next: ex
   return res.status(500).json({ error: 'Permintaan gagal diproses.' })
 })
 
-const server = app.listen(port, () => console.log(`EduGrade API berjalan pada port ${port}.`))
-
-async function shutdown() {
-  server.close()
-  await prisma.$disconnect()
-}
-
-process.on('SIGINT', () => { void shutdown() })
-process.on('SIGTERM', () => { void shutdown() })
+export default app

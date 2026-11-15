@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:api": "tsx watch src/server/index.ts",
-    "build": "tsc -b && vite build",
+    "dev:api": "tsx watch src/server/start.ts",
+    "build": "prisma generate && tsc -b && vite build",
     "build:api": "tsc -p tsconfig.server.json",
-    "start:api": "node dist-server/server/index.js",
+    "start:api": "node dist-server/server/start.js",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:push": "prisma db push",
