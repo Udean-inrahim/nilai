@@ -8,10 +8,13 @@ import { z } from 'zod'
 
 const app = express()
 const prisma = new PrismaClient()
-const jwtSecret = process.env.JWT_SECRET
 
-if (!jwtSecret || jwtSecret.length < 32) {
-  throw new Error('JWT_SECRET wajib diisi dengan secret acak minimal 32 karakter.')
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET
+  if (!secret || secret.length < 32) {
+    throw new Error('JWT_SECRET wajib diisi dengan secret acak minimal 32 karakter.')
+  }
+  return secret
 }
 
 app.use(cors({ origin: true }))
@@ -31,7 +34,7 @@ function authenticate(req: AuthRequest, res: express.Response, next: express.Nex
     return
   }
   try {
-    const payload = jwt.verify(token, jwtSecret as string) as jwt.JwtPayload
+    const payload = jwt.verify(token, getJwtSecret()) as jwt.JwtPayload
     if (typeof payload.sub !== 'string') throw new Error('Invalid token subject')
     req.userId = payload.sub
     next()
@@ -110,7 +113,7 @@ app.post('/api/auth/register', route(async (req, res) => {
   const email = body.data.email.toLowerCase()
   const passwordHash = await bcrypt.hash(body.data.password, 12)
   const user = await prisma.user.create({ data: { name: body.data.name, email, passwordHash }, select: { id: true, name: true, email: true } })
-  const token = jwt.sign({}, jwtSecret as string, { subject: user.id, expiresIn: '8h' })
+  const token = jwt.sign({}, getJwtSecret(), { subject: user.id, expiresIn: '8h' })
   return res.status(201).json({ user, token })
 }))
 
@@ -119,7 +122,7 @@ app.post('/api/auth/login', route(async (req, res) => {
   if (!body.success) return res.status(400).json({ error: 'Email atau kata sandi tidak valid.' })
   const user = await prisma.user.findUnique({ where: { email: body.data.email.toLowerCase() } })
   if (!user || !(await bcrypt.compare(body.data.password, user.passwordHash))) return res.status(401).json({ error: 'Email atau kata sandi salah.' })
-  const token = jwt.sign({}, jwtSecret as string, { subject: user.id, expiresIn: '8h' })
+  const token = jwt.sign({}, getJwtSecret(), { subject: user.id, expiresIn: '8h' })
   return res.json({ user: { id: user.id, name: user.name, email: user.email }, token })
 }))
 
