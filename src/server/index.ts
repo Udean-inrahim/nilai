@@ -51,6 +51,7 @@ const periodSchema = z.string().trim().regex(/^\d{4}\/\d{4}-(Ganjil|Genap)$/).de
 const weightValue = z.union([z.number(), z.string().regex(/^\d+(\.\d{1,2})?$/).transform(Number)])
 const weightsSchema = z.object({
   assignmentWeight: weightValue.pipe(z.number().min(0).max(100)),
+  dailyTestWeight: weightValue.pipe(z.number().min(0).max(100)).default(0),
   midtermWeight: weightValue.pipe(z.number().min(0).max(100)),
   finalWeight: weightValue.pipe(z.number().min(0).max(100)),
   attendanceWeight: weightValue.pipe(z.number().min(0).max(100)),
@@ -77,6 +78,7 @@ const classSchema = z.object({
   academicYear: z.string().trim().min(1).max(20),
 })
 const subjectSchema = z.object({ name: z.string().trim().min(1).max(120), classId: idSchema })
+const assessmentSchema = z.object({ studentId: idSchema, subjectId: idSchema, period: periodSchema, category: z.enum(['chapter_assignment', 'daily_test']), label: z.string().trim().min(1).max(120), score: scoreSchema })
 
 function numberOrNull(value: Prisma.Decimal | null): number | null {
   return value === null ? null : Number(value)
@@ -90,9 +92,10 @@ function getPredicate(score: number): string {
   return 'E'
 }
 
-function calcFinal(scores: { assignmentScore: number | null; midtermScore: number | null; finalExamScore: number | null; attendanceScore: number | null }, weights: { assignmentWeight: number; midtermWeight: number; finalWeight: number; attendanceWeight: number }): number | null {
-  if (scores.assignmentScore === null || scores.midtermScore === null || scores.finalExamScore === null || scores.attendanceScore === null) return null
-  const sum = scores.assignmentScore * weights.assignmentWeight + scores.midtermScore * weights.midtermWeight + scores.finalExamScore * weights.finalWeight + scores.attendanceScore * weights.attendanceWeight
+function calcFinal(scores: { assignmentScore: number | null; dailyTestScore?: number | null; midtermScore: number | null; finalExamScore: number | null; attendanceScore: number | null }, weights: { assignmentWeight: number; dailyTestWeight?: number; midtermWeight: number; finalWeight: number; attendanceWeight: number }): number | null {
+  const dailyTestWeight = weights.dailyTestWeight ?? 0
+  if (scores.assignmentScore === null || (dailyTestWeight > 0 && scores.dailyTestScore == null) || scores.midtermScore === null || scores.finalExamScore === null || scores.attendanceScore === null) return null
+  const sum = scores.assignmentScore * weights.assignmentWeight + (scores.dailyTestScore ?? 0) * dailyTestWeight + scores.midtermScore * weights.midtermWeight + scores.finalExamScore * weights.finalWeight + scores.attendanceScore * weights.attendanceWeight
   return Math.round(sum) / 100
 }
 
@@ -102,6 +105,25 @@ async function ownedClass(classId: string, teacherId: string) {
 
 async function ownedSubject(subjectId: string, teacherId: string) {
   return prisma.subject.findFirst({ where: { id: subjectId, teacherId }, include: { weights: true } })
+}
+
+function averageAssessmentScores(items: { category: string; score: Prisma.Decimal | null }[], category: string): number | null {
+  const scores = items.filter((item) => item.category === category && item.score !== null).map((item) => Number(item.score))
+  return scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : null
+}
+
+async function recalculateGradeForAssessment(studentId: string, subjectId: string, period: string) {
+  const [grade, weights, assessments] = await Promise.all([
+    prisma.grade.findUnique({ where: { studentId_subjectId_period: { studentId, subjectId, period } } }),
+    prisma.assessmentWeights.findUnique({ where: { subjectId } }),
+    prisma.studentAssessment.findMany({ where: { studentId, subjectId, period } }),
+  ])
+  if (!grade || !weights) return
+  const assignmentScore = averageAssessmentScores(assessments, 'chapter_assignment') ?? numberOrNull(grade.assignmentScore)
+  const dailyTestScore = averageAssessmentScores(assessments, 'daily_test')
+  const scores = { assignmentScore, dailyTestScore, midtermScore: numberOrNull(grade.midtermScore), finalExamScore: numberOrNull(grade.finalExamScore), attendanceScore: numberOrNull(grade.attendanceScore) }
+  const finalGrade = calcFinal(scores, { assignmentWeight: Number(weights.assignmentWeight), dailyTestWeight: Number(weights.dailyTestWeight), midtermWeight: Number(weights.midtermWeight), finalWeight: Number(weights.finalWeight), attendanceWeight: Number(weights.attendanceWeight) })
+  await prisma.grade.update({ where: { id: grade.id }, data: { assignmentScore, finalGrade, predicate: finalGrade === null ? null : getPredicate(finalGrade) } })
 }
 
 app.get('/api/health', (_req, res) => res.json({ status: 'ok' }))
@@ -266,7 +288,10 @@ app.put('/api/weights/:subjectId', ...asyncAuth, route(async (req, res) => {
     const saved = await tx.assessmentWeights.upsert({ where: { subjectId: id.data }, create: { subjectId: id.data, ...weights.data }, update: weights.data })
     const grades = await tx.grade.findMany({ where: { subjectId: id.data } })
     for (const grade of grades) {
-      const scores = { assignmentScore: numberOrNull(grade.assignmentScore), midtermScore: numberOrNull(grade.midtermScore), finalExamScore: numberOrNull(grade.finalExamScore), attendanceScore: numberOrNull(grade.attendanceScore) }
+      const assessments = await tx.studentAssessment.findMany({ where: { studentId: grade.studentId, subjectId: grade.subjectId, period: grade.period } })
+      const chapterAverage = averageAssessmentScores(assessments, 'chapter_assignment')
+      const dailyAverage = averageAssessmentScores(assessments, 'daily_test')
+      const scores = { assignmentScore: chapterAverage ?? numberOrNull(grade.assignmentScore), dailyTestScore: dailyAverage, midtermScore: numberOrNull(grade.midtermScore), finalExamScore: numberOrNull(grade.finalExamScore), attendanceScore: numberOrNull(grade.attendanceScore) }
       const finalGrade = calcFinal(scores, weights.data)
       await tx.grade.update({ where: { id: grade.id }, data: { finalGrade, predicate: finalGrade === null ? null : getPredicate(finalGrade) } })
     }
@@ -284,6 +309,57 @@ app.get('/api/grades', ...asyncAuth, route(async (req, res) => {
   return res.json({ data: grades })
 }))
 
+app.get('/api/assessments', ...asyncAuth, route(async (req, res) => {
+  const query = z.object({ studentId: idSchema.optional(), subjectId: idSchema.optional(), period: periodSchema }).safeParse(req.query)
+  if (!query.success) return res.status(400).json({ error: 'Filter asesmen tidak valid.' })
+  if (query.data.studentId && query.data.subjectId) {
+    const subject = await ownedSubject(query.data.subjectId, req.userId as string)
+    const student = await prisma.student.findFirst({ where: { id: query.data.studentId, teacherId: req.userId, classId: subject?.classId } })
+    if (!subject || !student) return res.status(404).json({ error: 'Siswa atau mata pelajaran tidak ditemukan.' })
+  }
+  const data = await prisma.studentAssessment.findMany({ where: { period: query.data.period, student: { teacherId: req.userId }, ...(query.data.studentId ? { studentId: query.data.studentId } : {}), ...(query.data.subjectId ? { subjectId: query.data.subjectId } : {}) }, orderBy: [{ category: 'asc' }, { createdAt: 'asc' }] })
+  const averages = { assignment: averageAssessmentScores(data, 'chapter_assignment'), dailyTest: averageAssessmentScores(data, 'daily_test') }
+  return res.json({ data, averages })
+}))
+
+app.post('/api/assessments', ...asyncAuth, route(async (req, res) => {
+  const parsed = assessmentSchema.safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ error: 'Data asesmen tidak valid.' })
+  const subject = await ownedSubject(parsed.data.subjectId, req.userId as string)
+  const student = await prisma.student.findFirst({ where: { id: parsed.data.studentId, teacherId: req.userId, classId: subject?.classId } })
+  if (!subject || !student) return res.status(404).json({ error: 'Siswa atau mata pelajaran tidak ditemukan.' })
+  if (parsed.data.category === 'daily_test' && !/^Ulangan Harian \d+$/.test(parsed.data.label)) return res.status(400).json({ error: 'Label ulangan harian tidak valid.' })
+  const data = await prisma.studentAssessment.create({ data: parsed.data })
+  await recalculateGradeForAssessment(data.studentId, data.subjectId, data.period)
+  return res.status(201).json({ data })
+}))
+
+app.put('/api/assessments/:id', ...asyncAuth, route(async (req, res) => {
+  const id = idSchema.safeParse(req.params.id)
+  const parsed = assessmentSchema.safeParse(req.body)
+  if (!id.success || !parsed.success) return res.status(400).json({ error: 'ID atau data asesmen tidak valid.' })
+  const subject = await ownedSubject(parsed.data.subjectId, req.userId as string)
+  const student = await prisma.student.findFirst({ where: { id: parsed.data.studentId, teacherId: req.userId, classId: subject?.classId } })
+  const existing = await prisma.studentAssessment.findFirst({ where: { id: id.data, student: { teacherId: req.userId } } })
+  if (!subject || !student || !existing) return res.status(404).json({ error: 'Asesmen tidak ditemukan.' })
+  if (parsed.data.category === 'daily_test' && !/^Ulangan Harian \d+$/.test(parsed.data.label)) return res.status(400).json({ error: 'Label ulangan harian tidak valid.' })
+  const old = await prisma.studentAssessment.findUnique({ where: { id: id.data } })
+  const data = await prisma.studentAssessment.update({ where: { id: id.data }, data: parsed.data })
+  await recalculateGradeForAssessment(old!.studentId, old!.subjectId, old!.period)
+  if (old!.studentId !== data.studentId || old!.subjectId !== data.subjectId || old!.period !== data.period) await recalculateGradeForAssessment(data.studentId, data.subjectId, data.period)
+  return res.json({ data })
+}))
+
+app.delete('/api/assessments/:id', ...asyncAuth, route(async (req, res) => {
+  const id = idSchema.safeParse(req.params.id)
+  if (!id.success) return res.status(400).json({ error: 'ID asesmen tidak valid.' })
+  const item = await prisma.studentAssessment.findFirst({ where: { id: id.data, student: { teacherId: req.userId } } })
+  if (!item) return res.status(404).json({ error: 'Asesmen tidak ditemukan.' })
+  await prisma.studentAssessment.delete({ where: { id: item.id } })
+  await recalculateGradeForAssessment(item.studentId, item.subjectId, item.period)
+  return res.status(204).send()
+}))
+
 app.post('/api/grades', ...asyncAuth, route(async (req, res) => {
   const body = z.object({ studentId: idSchema, subjectId: idSchema, ...gradeInputSchema.shape }).safeParse(req.body)
   if (!body.success) return res.status(400).json({ error: 'Data nilai harus berada pada rentang 0 sampai 100.', details: body.error.flatten() })
@@ -291,8 +367,9 @@ app.post('/api/grades', ...asyncAuth, route(async (req, res) => {
   if (!subject || !subject.weights) return res.status(404).json({ error: 'Mata pelajaran atau bobot tidak ditemukan.' })
   const student = await prisma.student.findFirst({ where: { id: body.data.studentId, classId: subject.classId, teacherId: req.userId } })
   if (!student) return res.status(404).json({ error: 'Siswa tidak ditemukan pada kelas mata pelajaran ini.' })
-  const scores = { assignmentScore: body.data.assignmentScore ?? null, midtermScore: body.data.midtermScore ?? null, finalExamScore: body.data.finalExamScore ?? null, attendanceScore: body.data.attendanceScore ?? null }
-  const weights = { assignmentWeight: Number(subject.weights.assignmentWeight), midtermWeight: Number(subject.weights.midtermWeight), finalWeight: Number(subject.weights.finalWeight), attendanceWeight: Number(subject.weights.attendanceWeight) }
+   const assessments = await prisma.studentAssessment.findMany({ where: { studentId: student.id, subjectId: subject.id, period: body.data.period } })
+   const scores = { assignmentScore: averageAssessmentScores(assessments, 'chapter_assignment') ?? body.data.assignmentScore ?? null, dailyTestScore: averageAssessmentScores(assessments, 'daily_test'), midtermScore: body.data.midtermScore ?? null, finalExamScore: body.data.finalExamScore ?? null, attendanceScore: body.data.attendanceScore ?? null }
+   const weights = { assignmentWeight: Number(subject.weights.assignmentWeight), dailyTestWeight: Number(subject.weights.dailyTestWeight), midtermWeight: Number(subject.weights.midtermWeight), finalWeight: Number(subject.weights.finalWeight), attendanceWeight: Number(subject.weights.attendanceWeight) }
   const finalGrade = calcFinal(scores, weights)
   const grade = await prisma.grade.upsert({
     where: { studentId_subjectId_period: { studentId: student.id, subjectId: subject.id, period: body.data.period } },
@@ -308,8 +385,9 @@ app.put('/api/grades/:id', ...asyncAuth, route(async (req, res) => {
   if (!id.success || !body.success) return res.status(400).json({ error: 'ID atau data nilai tidak valid.' })
   const existing = await prisma.grade.findFirst({ where: { id: id.data, student: { schoolClass: { teacherId: req.userId } } }, include: { subject: { include: { weights: true } } } })
   if (!existing || !existing.subject.weights) return res.status(404).json({ error: 'Nilai tidak ditemukan.' })
-  const scores = { assignmentScore: body.data.assignmentScore ?? null, midtermScore: body.data.midtermScore ?? null, finalExamScore: body.data.finalExamScore ?? null, attendanceScore: body.data.attendanceScore ?? null }
-  const weights = { assignmentWeight: Number(existing.subject.weights.assignmentWeight), midtermWeight: Number(existing.subject.weights.midtermWeight), finalWeight: Number(existing.subject.weights.finalWeight), attendanceWeight: Number(existing.subject.weights.attendanceWeight) }
+   const assessments = await prisma.studentAssessment.findMany({ where: { studentId: existing.studentId, subjectId: existing.subjectId, period: body.data.period } })
+   const scores = { assignmentScore: averageAssessmentScores(assessments, 'chapter_assignment') ?? body.data.assignmentScore ?? null, dailyTestScore: averageAssessmentScores(assessments, 'daily_test'), midtermScore: body.data.midtermScore ?? null, finalExamScore: body.data.finalExamScore ?? null, attendanceScore: body.data.attendanceScore ?? null }
+   const weights = { assignmentWeight: Number(existing.subject.weights.assignmentWeight), dailyTestWeight: Number(existing.subject.weights.dailyTestWeight), midtermWeight: Number(existing.subject.weights.midtermWeight), finalWeight: Number(existing.subject.weights.finalWeight), attendanceWeight: Number(existing.subject.weights.attendanceWeight) }
   const finalGrade = calcFinal(scores, weights)
   const updated = await prisma.grade.update({ where: { id: existing.id }, data: { ...scores, period: body.data.period, finalGrade, predicate: finalGrade === null ? null : getPredicate(finalGrade) } })
   return res.json({ data: updated })

@@ -48,6 +48,7 @@ model Student {
   classId   String      @map("class_id") @db.Uuid
   schoolClass SchoolClass @relation(fields: [classId], references: [id], onDelete: Restrict)
   grades    Grade[]
+  assessments StudentAssessment[]
   createdAt DateTime    @default(now()) @map("created_at")
 
   @@unique([nis, teacherId])
@@ -64,6 +65,7 @@ model Subject {
   schoolClass SchoolClass      @relation(fields: [classId], references: [id], onDelete: Restrict)
   weights   AssessmentWeights?
   grades    Grade[]
+  assessments StudentAssessment[]
   thresholds GradeThreshold[]
   createdAt DateTime           @default(now()) @map("created_at")
 
@@ -76,10 +78,11 @@ model AssessmentWeights {
   id               String   @id @default(uuid()) @db.Uuid
   subjectId        String   @unique @map("subject_id") @db.Uuid
   subject          Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  assignmentWeight Decimal  @default(30) @map("assignment_weight") @db.Decimal(5, 2)
-  midtermWeight    Decimal  @default(25) @map("midterm_weight") @db.Decimal(5, 2)
-  finalWeight      Decimal  @default(35) @map("final_weight") @db.Decimal(5, 2)
+  assignmentWeight Decimal  @default(25) @map("assignment_weight") @db.Decimal(5, 2)
+  midtermWeight    Decimal  @default(20) @map("midterm_weight") @db.Decimal(5, 2)
+  finalWeight      Decimal  @default(20) @map("final_weight") @db.Decimal(5, 2)
   attendanceWeight Decimal  @default(10) @map("attendance_weight") @db.Decimal(5, 2)
+  dailyTestWeight Decimal  @default(25) @map("daily_test_weight") @db.Decimal(5, 2)
   updatedAt        DateTime @updatedAt @map("updated_at")
 
   @@map("assessment_weights")
@@ -104,6 +107,24 @@ model Grade {
   @@unique([studentId, subjectId, period])
   @@index([subjectId, period])
   @@map("grades")
+}
+
+model StudentAssessment {
+  id        String   @id @default(uuid()) @db.Uuid
+  studentId String   @map("student_id") @db.Uuid
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subjectId String   @map("subject_id") @db.Uuid
+  subject   Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  period    String   @db.VarChar(40)
+  category  String   @db.VarChar(30)
+  label     String   @db.VarChar(120)
+  score     Decimal? @db.Decimal(5, 2)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([studentId, subjectId, period, category, label])
+  @@index([studentId, subjectId, period, category])
+  @@map("student_assessments")
 }
 
 model GradeThreshold {

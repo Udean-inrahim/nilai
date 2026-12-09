@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { calculateFinal, defaultWeights, formatScore, isValidScore, predicate, scoreKeys } from './lib/grade'
+import { calculateFinal, calculateGradeComponents, defaultWeights, formatScore, isValidScore, predicate, rankStudents, scoreKeys } from './lib/grade'
 import { apiRequest, getSession, saveSession } from './lib/api'
-import type { AuthSession, GradeRecord, Page, ScoreKey, Store, Subject, Weights } from './types'
+import type { AssessmentRecord, AuthSession, GradeRecord, Page, ScoreKey, Store, Subject, Weights } from './types'
 
 const storageKey = 'edugrade-demo-v1'
 const apiEnabled = import.meta.env.VITE_API_ENABLED === 'true'
@@ -38,6 +38,7 @@ const seed: Store = {
     's7:sub-ind:2025/2026-Ganjil': { assignment: 93, midterm: null, final: null, attendance: 100 },
     's8:sub-his:2025/2026-Ganjil': { assignment: 77, midterm: 82, final: 80, attendance: 94 },
   },
+  assessments: [],
 }
 
 function loadStore(): Store {
@@ -52,7 +53,9 @@ function loadStore(): Store {
       migratedGrades[parts.length === 2 ? `${key}:2025/2026-Ganjil` : key] = value
     })
     parsed.grades = migratedGrades
-    return parsed
+    parsed.assessments = Array.isArray(parsed.assessments) ? parsed.assessments : []
+    const subjects = parsed.subjects.map((subject) => ({ ...subject, weights: { ...subject.weights, dailyTest: subject.weights?.dailyTest ?? 0 } }))
+    return { ...parsed, subjects, assessments: Array.isArray(parsed.assessments) ? parsed.assessments : [] }
   } catch {
     return structuredClone(seed)
   }
@@ -68,6 +71,7 @@ function gradeKey(studentId: string, subjectId: string, period = '2025/2026-Ganj
 
 function App() {
   const [store, setStore] = useState<Store>(loadStore)
+  const [assessmentLoading, setAssessmentLoading] = useState(false)
   const [session, setSession] = useState<AuthSession | null>(getSession)
   const [authBusy, setAuthBusy] = useState(false)
   const [authMessage, setAuthMessage] = useState('')
@@ -85,6 +89,7 @@ function App() {
   const [weightOpen, setWeightOpen] = useState(false)
   const [weightDraft, setWeightDraft] = useState<Weights>({ ...defaultWeights })
   const [studentDialog, setStudentDialog] = useState(false)
+  const [assessmentStudentId, setAssessmentStudentId] = useState<string | null>(null)
   const [studentDraft, setStudentDraft] = useState<StudentDraft>({ id: '', name: '', nis: '', classId: '', gender: 'Perempuan', status: 'Aktif' })
   const gradeSaveTimers = useRef<Record<string, number>>({})
 
@@ -101,11 +106,12 @@ function App() {
       setApiLoading(true)
       try {
         await apiRequest('/auth/me')
-        const [classesResponse, subjectsResponse, studentsResponse, gradesResponse] = await Promise.all([
+        const [classesResponse, subjectsResponse, studentsResponse, gradesResponse, assessmentsResponse] = await Promise.all([
           apiRequest<{ data: { id: string; name: string; gradeLevel: string; academicYear: string }[] }>('/classes'),
-          apiRequest<{ data: { id: string; name: string; classId: string; weights: { assignmentWeight: number; midtermWeight: number; finalWeight: number; attendanceWeight: number } | null }[] }>('/subjects'),
+          apiRequest<{ data: { id: string; name: string; classId: string; weights: { assignmentWeight: number; dailyTestWeight?: number; midtermWeight: number; finalWeight: number; attendanceWeight: number } | null }[] }>('/subjects'),
           apiRequest<{ data: { id: string; nis: string; name: string; gender: string; status: string; classId: string }[] }>('/students'),
           apiRequest<{ data: { studentId: string; subjectId: string; period: string; assignmentScore: number | null; midtermScore: number | null; finalExamScore: number | null; attendanceScore: number | null }[] }>(`/grades?period=${encodeURIComponent(period)}`),
+          apiRequest<{ data: AssessmentRecord[] }>(`/assessments?period=${encodeURIComponent(period)}`),
         ])
         if (cancelled) return
         const remoteGrades: Store['grades'] = {}
@@ -119,9 +125,10 @@ function App() {
         })
         setStore({
           classes: classesResponse.data.map((item) => ({ id: item.id, name: item.name, grade: item.gradeLevel, year: item.academicYear })),
-          subjects: subjectsResponse.data.map((item) => ({ id: item.id, name: item.name, classId: item.classId, weights: item.weights ? { assignment: Number(item.weights.assignmentWeight), midterm: Number(item.weights.midtermWeight), final: Number(item.weights.finalWeight), attendance: Number(item.weights.attendanceWeight) } : { ...defaultWeights } })),
+          subjects: subjectsResponse.data.map((item) => ({ id: item.id, name: item.name, classId: item.classId, weights: item.weights ? { assignment: Number(item.weights.assignmentWeight), dailyTest: Number(item.weights.dailyTestWeight ?? 0), midterm: Number(item.weights.midtermWeight), final: Number(item.weights.finalWeight), attendance: Number(item.weights.attendanceWeight) } : { ...defaultWeights } })),
           students: studentsResponse.data,
           grades: remoteGrades,
+          assessments: assessmentsResponse.data,
         })
         const firstClass = classesResponse.data[0]
         if (firstClass) {
@@ -141,6 +148,17 @@ function App() {
     void loadRemoteData()
     return () => { cancelled = true }
   }, [session, period])
+
+  useEffect(() => {
+    if (!apiEnabled || !session || !subjectId) return
+    let cancelled = false
+    setAssessmentLoading(true)
+    apiRequest<{ data: AssessmentRecord[] }>(`/assessments?subjectId=${encodeURIComponent(subjectId)}&period=${encodeURIComponent(period)}`)
+      .then(({ data }) => { if (!cancelled) setStore((current) => ({ ...current, assessments: [...current.assessments.filter((item) => item.subjectId !== subjectId || item.period !== period), ...data] })) })
+      .catch((error) => { if (!cancelled) setToast(error instanceof Error ? error.message : 'Asesmen gagal dimuat.') })
+      .finally(() => { if (!cancelled) setAssessmentLoading(false) })
+    return () => { cancelled = true }
+  }, [session, subjectId, period])
 
   useEffect(() => {
     if (!store.classes.length) return
@@ -173,8 +191,17 @@ function App() {
   const recordFor = (studentId: string, subject: Subject): GradeRecord => store.grades[gradeKey(studentId, subject.id, period)] ?? {}
 
   const dashboardSubject = store.subjects.find((subject) => subject.id === subjectId && subject.classId === classId) ?? classSubjects[0]
-  const dashboardRows = dashboardSubject ? studentsInClass(classId).map((student) => ({ student, record: recordFor(student.id, dashboardSubject), score: calculateFinal(recordFor(student.id, dashboardSubject), dashboardSubject.weights) })) : []
+  const dashboardRows = dashboardSubject ? studentsInClass(classId).map((student) => { const record = recordFor(student.id, dashboardSubject); const assessments = store.assessments.filter((item) => item.studentId === student.id && item.subjectId === dashboardSubject.id && item.period === period); return { student, record, score: calculateFinal(record, dashboardSubject.weights, assessments) } }) : []
   const completeRows = dashboardRows.filter((row) => row.score !== null)
+  const classRankings = store.students.filter((student) => student.classId === classId).map((student) => {
+    const scores = classSubjects.map((subject) => {
+      const record = recordFor(student.id, subject)
+      const assessments = store.assessments.filter((item) => item.studentId === student.id && item.subjectId === subject.id && item.period === period)
+      return calculateFinal(record, subject.weights, assessments)
+    }).filter((score): score is number => score !== null)
+    return { student, average: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : null }
+  }).filter((row): row is { student: Store['students'][number]; average: number } => row.average !== null).sort((a, b) => b.average - a.average)
+  const rankedStudents = rankStudents(classRankings.map(({ student, average }) => ({ id: student.id, student, score: average })))
   const average = completeRows.length ? completeRows.reduce((sum, row) => sum + (row.score ?? 0), 0) / completeRows.length : null
   const highest = [...completeRows].sort((a, b) => (b.score ?? 0) - (a.score ?? 0))[0]
   const incomplete = dashboardRows.filter((row) => row.score === null)
@@ -188,7 +215,9 @@ function App() {
       if (!`${student.name} ${student.nis}`.toLowerCase().includes(query.toLowerCase())) return []
       return store.subjects.filter((subject) => subject.classId === student.classId && (reportSubject === 'all' || subject.id === reportSubject)).map((subject) => {
         const record = store.grades[gradeKey(student.id, subject.id, period)] ?? {}
-        return { student, subject, record, score: calculateFinal(record, subject.weights) }
+        const assessments = store.assessments.filter((item) => item.studentId === student.id && item.subjectId === subject.id && item.period === period)
+        const components = calculateGradeComponents(record, assessments)
+    return { student, subject, record: { ...record, ...components }, score: calculateFinal(record, subject.weights, assessments) }
       })
     })
     return rows.sort((a, b) => a.student.name.localeCompare(b.student.name, 'id'))
@@ -232,6 +261,7 @@ function App() {
   }
 
   function updateGrade(studentId: string, key: ScoreKey, raw: string) {
+    if (key === 'dailyTest') return
     if (!isValidScore(raw)) return
     if (apiEnabled && session) {
       const id = gradeKey(studentId, subjectId, period)
@@ -241,8 +271,8 @@ function App() {
       })
       window.clearTimeout(gradeSaveTimers.current[id])
       gradeSaveTimers.current[id] = window.setTimeout(() => {
-        const apiKeys: Record<ScoreKey, string> = { assignment: 'assignmentScore', midterm: 'midtermScore', final: 'finalExamScore', attendance: 'attendanceScore' }
-        const apiRecord = Object.fromEntries(scoreKeys.map((scoreKey) => [apiKeys[scoreKey], updated[scoreKey] ?? null]))
+        const apiKeys: Partial<Record<ScoreKey, string>> = { assignment: 'assignmentScore', midterm: 'midtermScore', final: 'finalExamScore', attendance: 'attendanceScore' }
+        const apiRecord = Object.fromEntries(scoreKeys.filter((scoreKey) => apiKeys[scoreKey]).map((scoreKey) => [apiKeys[scoreKey] as string, updated[scoreKey] ?? null]))
         void apiRequest('/grades', { method: 'POST', body: JSON.stringify({ studentId, subjectId, period, ...apiRecord }) }).catch((error) => setToast(error instanceof Error ? error.message : 'Nilai gagal disimpan.'))
       }, 450)
       return
@@ -251,6 +281,29 @@ function App() {
       const id = gradeKey(studentId, subjectId, period)
       return { ...current, grades: { ...current.grades, [id]: { ...current.grades[id], [key]: raw === '' ? null : Number(raw) } } }
     })
+  }
+
+  async function saveAssessment(assessment: Omit<AssessmentRecord, 'id'> & { id?: string }) {
+    if (!isValidScore(assessment.score === null ? '' : String(assessment.score))) return
+    try {
+      let saved: AssessmentRecord = { ...assessment, id: assessment.id ?? crypto.randomUUID() }
+      if (apiEnabled && session) {
+        const { id, ...body } = assessment
+        const response = await apiRequest<{ data: AssessmentRecord }>(id ? `/assessments/${id}` : '/assessments', { method: id ? 'PUT' : 'POST', body: JSON.stringify(body) })
+        saved = response.data
+      }
+      setStore((current) => ({ ...current, assessments: [...current.assessments.filter((item) => item.id !== saved.id), saved] }))
+      setToast('Nilai asesmen disimpan.')
+    } catch (error) { setToast(error instanceof Error ? error.message : 'Nilai asesmen gagal disimpan.') }
+  }
+
+  async function deleteAssessment(id: string) {
+    if (!confirm('Hapus nilai asesmen ini?')) return
+    try {
+      if (apiEnabled && session) await apiRequest(`/assessments/${id}`, { method: 'DELETE' })
+      setStore((current) => ({ ...current, assessments: current.assessments.filter((item) => item.id !== id) }))
+      setToast('Nilai asesmen dihapus.')
+    } catch (error) { setToast(error instanceof Error ? error.message : 'Nilai asesmen gagal dihapus.') }
   }
 
   function openStudentForm(studentId = '') {
@@ -380,7 +433,7 @@ function App() {
     if (!activeSubject) return
     if (!confirm('Perubahan bobot menghitung ulang seluruh nilai akhir. Lanjutkan?')) return
     if (apiEnabled && session) {
-      const payload = { assignmentWeight: weightDraft.assignment, midtermWeight: weightDraft.midterm, finalWeight: weightDraft.final, attendanceWeight: weightDraft.attendance }
+      const payload = { assignmentWeight: weightDraft.assignment, dailyTestWeight: weightDraft.dailyTest, midtermWeight: weightDraft.midterm, finalWeight: weightDraft.final, attendanceWeight: weightDraft.attendance }
       void apiRequest(`/weights/${activeSubject.id}`, { method: 'PUT', body: JSON.stringify(payload) }).then(() => { setStore((current) => ({ ...current, subjects: current.subjects.map((subject) => subject.id === activeSubject.id ? { ...subject, weights: weightDraft } : subject) })); setWeightOpen(false); setToast('Bobot disimpan dan nilai dihitung ulang.') }).catch((error) => setToast(error instanceof Error ? error.message : 'Bobot gagal disimpan.'))
       return
     }
@@ -390,8 +443,8 @@ function App() {
   }
 
   function exportCsv() {
-    const headers = ['NIS', 'Nama siswa', 'Kelas', 'Mata pelajaran', 'Tugas', 'UTS', 'UAS', 'Kehadiran', 'Nilai akhir', 'Predikat']
-    const rows = reportRows.map(({ student, subject, record, score }) => [student.nis, student.name, className(student.classId), subject.name, record.assignment ?? '', record.midterm ?? '', record.final ?? '', record.attendance ?? '', score === null ? '' : formatScore(score), score === null ? '' : predicate(score)])
+    const headers = ['NIS', 'Nama siswa', 'Kelas', 'Mata pelajaran', 'Tugas', 'Ulangan Harian', 'UTS', 'UAS', 'Kehadiran', 'Nilai akhir', 'Predikat']
+    const rows = reportRows.map(({ student, subject, record, score }) => [student.nis, student.name, className(student.classId), subject.name, record.assignment ?? '', record.dailyTest ?? '', record.midterm ?? '', record.final ?? '', record.attendance ?? '', score === null ? '' : formatScore(score), score === null ? '' : predicate(score)])
     if (!rows.length) { setToast('Tidak ada data untuk diunduh.'); return }
     const csv = '\ufeff' + [headers, ...rows].map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(';')).join('\r\n')
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
@@ -436,18 +489,19 @@ function App() {
         <div className="dashboard-grid"><div className="main-column"><section className="overview-panel"><div className="panel-heading dashboard-heading"><div><h2>Gambaran kelas</h2><p>Statistik berdasarkan periode terpilih</p></div><div className="dashboard-filters"><PeriodSelect period={period} onChange={setPeriod}/><label className="field-label"><span>Kelas</span><select value={classId} onChange={(event) => { setClassId(event.target.value); const next = store.subjects.find((subject) => subject.classId === event.target.value); if (next) setSubjectId(next.id) }}>{store.classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="field-label"><span>Mata pelajaran</span><select value={dashboardSubject?.id ?? ''} onChange={(event) => setSubjectId(event.target.value)}>{classSubjects.map((subject) => <option key={subject.id} value={subject.id}>{subject.name}</option>)}</select></label></div></div>
           <div className="stat-row"><div className="stat-block"><span className="stat-label">Rata-rata kelas</span><div className="stat-value"><strong>{formatScore(average)}</strong><span className="stat-unit">/ 100</span></div><span className="stat-foot">{completeRows.length} dari {dashboardRows.length} nilai lengkap</span></div><div className="stat-divider"/><div className="stat-block"><span className="stat-label">Nilai tertinggi</span><div className="stat-value"><strong>{formatScore(highest?.score ?? null)}</strong></div><span className="stat-foot">{highest?.student.name ?? 'Belum ada nilai lengkap'}</span></div><div className="stat-divider"/><div className="stat-block"><span className="stat-label">Belum lengkap</span><div className="stat-value"><strong>{incomplete.length}</strong><span className="stat-unit">siswa</span></div><span className="stat-foot">Perlu dilengkapi</span></div></div>
           <div className="distribution"><div className="distribution-title"><h3>Sebaran predikat</h3><span>{completeRows.length} siswa dihitung</span></div><div className="distribution-bars">{distribution.map(({ mark, count }) => <div className="bar-column" key={mark}><span className="bar-count">{count || ''}</span><div className="bar-track"><div className={`bar-fill grade-${mark.toLowerCase()}`} style={{ height: `${count ? Math.max(5, count / maxCount * 100) : 0}%` }}/></div><span className="bar-letter">{mark}</span></div>)}</div><div className="distribution-legend">{distribution.map(({ mark, count }) => <span className="legend-item" key={mark}><i className={`legend-square grade-${mark.toLowerCase()}`} aria-hidden="true"/>{mark} · {count}</span>)}</div></div>
-        </section><section className="table-panel"><div className="panel-heading table-heading"><div><h2>Perlu diperiksa</h2><p>Siswa dengan komponen nilai belum lengkap</p></div><a href="#nilai" className="text-link" onClick={(event) => { event.preventDefault(); navigate('nilai') }}>Lihat semua nilai <span aria-hidden="true">↗</span></a></div><div className="table-scroll"><table><thead><tr><th>SISWA</th><th>KELAS</th><th>MATA PELAJARAN</th><th>KOMPONEN KOSONG</th><th/></tr></thead><tbody>{incomplete.length ? incomplete.slice(0, 4).map(({ student, record }) => <tr key={student.id}><td><StudentCell name={student.name} nis={student.nis}/></td><td><span className="class-chip">{className(student.classId)}</span></td><td>{dashboardSubject?.name ?? '-'}</td><td><span className="pending-label">{scoreKeys.filter((key) => record[key] === null || record[key] === undefined).length} komponen</span></td><td><button className="row-link" onClick={() => navigate('nilai')}>Lengkapi</button></td></tr>) : <EmptyRow colSpan={5} message={dashboardRows.length ? 'Semua nilai kelas ini sudah lengkap.' : 'Belum ada siswa di kelas ini. Tambahkan siswa untuk mulai.'}/>}</tbody></table></div></section></div>
+        </section><section className="table-panel"><div className="panel-heading table-heading"><div><h2>Peringkat kelas</h2><p>Nilai akhir lengkap � {className(classId)} � {period}</p></div></div><div className="table-scroll"><table><thead><tr><th>PERINGKAT</th><th>SISWA</th><th>RATA-RATA</th></tr></thead><tbody>{rankedStudents.length ? rankedStudents.map((row) => <tr key={row.student.id}><td>{row.rank}</td><td><StudentCell name={row.student.name} nis={row.student.nis}/></td><td>{formatScore(row.score)}</td></tr>) : <EmptyRow colSpan={3} message="Belum ada nilai akhir lengkap untuk peringkat kelas."/>}</tbody></table></div></section><section className="table-panel"><div className="panel-heading table-heading"><div><h2>Perlu diperiksa</h2><p>Siswa dengan komponen nilai belum lengkap</p></div><a href="#nilai" className="text-link" onClick={(event) => { event.preventDefault(); navigate('nilai') }}>Lihat semua nilai <span aria-hidden="true">↗</span></a></div><div className="table-scroll"><table><thead><tr><th>SISWA</th><th>KELAS</th><th>MATA PELAJARAN</th><th>KOMPONEN KOSONG</th><th/></tr></thead><tbody>{incomplete.length ? incomplete.slice(0, 4).map(({ student, record }) => <tr key={student.id}><td><StudentCell name={student.name} nis={student.nis}/></td><td><span className="class-chip">{className(student.classId)}</span></td><td>{dashboardSubject?.name ?? '-'}</td><td><span className="pending-label">{scoreKeys.filter((key) => record[key] === null || record[key] === undefined).length} komponen</span></td><td><button className="row-link" onClick={() => navigate('nilai')}>Lengkapi</button></td></tr>) : <EmptyRow colSpan={5} message={dashboardRows.length ? 'Semua nilai kelas ini sudah lengkap.' : 'Belum ada siswa di kelas ini. Tambahkan siswa untuk mulai.'}/>}</tbody></table></div></section></div>
         <aside className="side-column"><section className="class-panel"><div className="side-panel-heading"><div><h2>Kelas saya</h2><p>Daftar kelas aktif</p></div></div><div className="class-list">{store.classes.map((item) => <div className="class-list-item" key={item.id}><span className="class-monogram">{item.grade}</span><span className="class-list-copy"><strong>{item.name}</strong><small>{item.year}</small></span><span className="class-size">{studentsInClass(item.id).length} siswa</span></div>)}</div><a href="#kelas" className="side-link" onClick={(event) => { event.preventDefault(); navigate('kelas') }}>Kelola kelas <span aria-hidden="true">↗</span></a></section><section className="weight-panel"><div className="weight-top"><span className="weight-symbol">%</span><span className="weight-caption">KONFIGURASI NILAI</span></div><h2>Bobot penilaian</h2><p>Pastikan komposisi penilaian sesuai kebutuhan mata pelajaran.</p><div className="weight-meter"><div className="weight-meter-fill" style={{ width: `${Math.min(100, Object.values(dashboardSubject?.weights ?? defaultWeights).reduce((sum, value) => sum + value, 0))}%` }}/></div><div className="weight-total"><span>Total bobot</span><strong>{Object.values(dashboardSubject?.weights ?? defaultWeights).reduce((sum, value) => sum + value, 0)}%</strong></div><button className="button button-outline" onClick={() => navigate('nilai')}>Atur bobot</button></section><div className="quote-note"><span className="quote-line"/><p>Nilai belum lengkap tidak masuk ke rata-rata kelas.</p><small>Aturan pengolahan Nilai</small></div></aside></div><footer className="page-footer"><span>Nilai <span className="footer-dot">·</span> Buku nilai digital</span><span>Data contoh untuk demonstrasi</span></footer></section>}
 
-      {page === 'nilai' && <section className="page-view"><PageHeading eyebrow="PENILAIAN AKADEMIK" title="Input nilai" description="Nilai akhir muncul setelah seluruh komponen terisi."><button className="button button-dark" onClick={() => setToast('Perubahan nilai sudah tersimpan otomatis.')}>Simpan perubahan</button></PageHeading><section className="content-panel"><div className="filter-bar"><label className="field-label">Kelas<select value={classId} onChange={(event) => { setClassId(event.target.value); const next = store.subjects.find((subject) => subject.classId === event.target.value); setSubjectId(next?.id ?? '') }}>{store.classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="field-label">Mata pelajaran<select value={subjectId} onChange={(event) => setSubjectId(event.target.value)}>{classSubjects.map((subject) => <option key={subject.id} value={subject.id}>{subject.name}</option>)}</select></label><SearchInput value={query} onChange={setQuery}/><button className="button button-light" onClick={() => { if (!activeSubject) { setToast('Tambahkan mata pelajaran terlebih dahulu.'); return } setWeightDraft({ ...activeSubject.weights }); setWeightOpen((open) => !open) }}>Atur bobot</button></div>
+      {page === 'nilai' && <section className="page-view"><PageHeading eyebrow="PENILAIAN AKADEMIK" title="Input nilai" description="Nilai akhir muncul setelah seluruh komponen terisi."><button className="button button-dark" onClick={() => setToast('Perubahan nilai sudah tersimpan otomatis.')}>Simpan perubahan</button></PageHeading><section className="content-panel">{assessmentLoading && <p role="status">Memuat asesmen...</p>}<div className="filter-bar"><label className="field-label">Kelas<select value={classId} onChange={(event) => { setClassId(event.target.value); const next = store.subjects.find((subject) => subject.classId === event.target.value); setSubjectId(next?.id ?? '') }}>{store.classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="field-label">Mata pelajaran<select value={subjectId} onChange={(event) => setSubjectId(event.target.value)}>{classSubjects.map((subject) => <option key={subject.id} value={subject.id}>{subject.name}</option>)}</select></label><SearchInput value={query} onChange={setQuery}/><button className="button button-light" onClick={() => { if (!activeSubject) { setToast('Tambahkan mata pelajaran terlebih dahulu.'); return } setWeightDraft({ ...activeSubject.weights }); setWeightOpen((open) => !open) }}>Atur bobot</button></div>
         {weightOpen && <div className="weight-editor"><div className="weight-editor-head"><div><h2>Bobot penilaian</h2><p>Total wajib tepat 100%. Perubahan berlaku untuk mata pelajaran terpilih.</p></div><strong>{Object.values(weightDraft).reduce((sum, value) => sum + value, 0)}%</strong></div><div className="weight-inputs">{scoreKeys.map((key) => <label key={key}>{scoreLabel(key)} (%)<input type="number" min="0" max="100" value={weightDraft[key]} onChange={(event) => setWeightDraft((current) => ({ ...current, [key]: Number(event.target.value) }))}/></label>)}<button className="button button-dark" onClick={saveWeights}>Simpan bobot</button></div></div>}
-        <div className="grade-table-wrap"><table className="grade-table"><thead><tr><th>SISWA</th>{scoreKeys.map((key) => <th key={key}>{scoreLabel(key)}<span className="weight-hint">{activeSubject?.weights[key] ?? 0}%</span></th>)}<th>NILAI AKHIR</th><th>PREDIKAT</th></tr></thead><tbody>{gradeStudents.length ? gradeStudents.map((student) => { const record = activeSubject ? recordFor(student.id, activeSubject) : {}; const score = activeSubject ? calculateFinal(record, activeSubject.weights) : null; return <tr key={student.id}><td><StudentCell name={student.name} nis={student.nis}/></td>{scoreKeys.map((key) => <td key={key}><label className="sr-only" htmlFor={`${student.id}-${key}`}>{scoreLabel(key)} untuk {student.name}</label><input id={`${student.id}-${key}`} className="score-input" type="number" min="0" max="100" step="0.01" value={record[key] ?? ''} aria-invalid={!isValidScore(String(record[key] ?? ''))} onChange={(event) => { if (!isValidScore(event.target.value)) { event.currentTarget.setCustomValidity('Nilai harus berada pada rentang 0 sampai 100.'); event.currentTarget.reportValidity(); return } event.currentTarget.setCustomValidity(''); updateGrade(student.id, key, event.target.value) }}/></td>)}<td>{score === null ? <span className="not-complete">Belum lengkap</span> : <span className="final-score">{formatScore(score)}</span>}</td><td>{score === null ? '-' : <GradeMark score={score}/>}</td></tr> }) : <EmptyRow colSpan={7} message="Belum ada siswa yang cocok. Tambahkan siswa atau ubah pencarian."/>}</tbody></table></div><div className="table-bottom"><span>{gradeStudents.length} siswa</span><span>Nilai kosong tidak dihitung sebagai nol.</span></div></section></section>}
+        <div className="grade-table-wrap"><table className="grade-table"><thead><tr><th>SISWA</th><th>RATA-RATA NILAI</th><th>PREDIKAT</th><th>ASESMEN</th></tr></thead><tbody>{gradeStudents.length ? gradeStudents.map((student) => { const record = activeSubject ? recordFor(student.id, activeSubject) : {}; const assessments = store.assessments.filter((item) => item.studentId === student.id && item.subjectId === subjectId && item.period === period); const score = activeSubject ? calculateFinal(record, activeSubject.weights, assessments) : null; return <tr key={student.id}><td><StudentCell name={student.name} nis={student.nis}/></td><td>{score === null ? <span className="not-complete">Belum lengkap</span> : <span className="final-score">{formatScore(score)}</span>}</td><td>{score === null ? '-' : <GradeMark score={score}/>}</td><td><button type="button" className="row-link" onClick={() => setAssessmentStudentId(student.id)}>Kelola asesmen</button></td></tr> }) : <EmptyRow colSpan={4} message="Belum ada siswa yang cocok. Tambahkan siswa atau ubah pencarian."/>}</tbody></table></div><div className="table-bottom"><span>{gradeStudents.length} siswa</span><span>Nilai akhir memakai bobot setiap komponen.</span></div></section></section>}
 
       {page === 'siswa' && <section className="page-view"><PageHeading eyebrow="DATA AKADEMIK" title="Data siswa" description="Kelola daftar siswa dan status keaktifannya."><button className="button button-dark" onClick={() => openStudentForm()}>+ Tambah siswa</button></PageHeading><section className="content-panel"><div className="filter-bar"><label className="field-label">Filter kelas<select value={reportClass} onChange={(event) => setReportClass(event.target.value)}><option value="all">Semua kelas</option>{store.classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><SearchInput value={query} onChange={setQuery}/><span className="filter-spacer"/><span className="muted-text">{store.students.filter((student) => (reportClass === 'all' || student.classId === reportClass) && `${student.name} ${student.nis}`.toLowerCase().includes(query.toLowerCase())).length} siswa</span></div><div className="table-scroll"><table><thead><tr><th>NIS</th><th>NAMA SISWA</th><th>KELAS</th><th>JENIS KELAMIN</th><th>STATUS</th><th>AKSI</th></tr></thead><tbody>{store.students.filter((student) => (reportClass === 'all' || student.classId === reportClass) && `${student.name} ${student.nis}`.toLowerCase().includes(query.toLowerCase())).map((student) => <tr key={student.id}><td>{student.nis}</td><td><StudentCell name={student.name}/></td><td>{className(student.classId)}</td><td>{student.gender}</td><td><span className="pending-label">{student.status}</span></td><td><button className="row-link" onClick={() => openStudentForm(student.id)}>Ubah</button><button className="row-link" onClick={() => deleteStudent(student.id)}>Hapus</button></td></tr>)}{store.students.length === 0 && <EmptyRow colSpan={6} message="Daftar masih kosong. Tambahkan siswa untuk mengelola nilai."/>}</tbody></table></div></section></section>}
 
       {page === 'kelas' && <section className="page-view"><PageHeading eyebrow="PENGELOLAAN AKADEMIK" title="Kelas & mata pelajaran" description="Ringkasan rombongan belajar dan mata pelajaran yang dikelola."><button className="button button-dark" onClick={addClass}>+ Tambah kelas</button></PageHeading><div className="class-page-layout"><section className="content-panel"><div className="panel-heading"><div><h2>Daftar kelas</h2><p>Tahun ajaran 2025/2026</p></div></div><div className="class-cards">{store.classes.length ? store.classes.map((item) => <div className="class-card" key={item.id}><span className="class-card-mark">{item.grade}</span><span className="class-card-copy"><strong>{item.name}</strong><small>Tahun ajaran {item.year}</small></span><span className="class-card-count">{studentsInClass(item.id).length}<small>siswa</small></span><button className="row-link" onClick={() => editClass(item.id)}>Ubah</button><button className="row-link" onClick={() => deleteClass(item.id)}>Hapus</button></div>) : <EmptyMessage message="Belum ada kelas. Tambahkan kelas untuk mengelompokkan siswa."/>}</div></section><section className="content-panel subjects-panel"><div className="panel-heading"><div><h2>Mata pelajaran</h2><p>Ditugaskan pada kelas</p></div><button className="button button-light" onClick={addSubject}>+ Tambah mapel</button></div><div className="subject-list">{store.subjects.length ? store.subjects.map((subject) => <div className="subject-item" key={subject.id}><span className="subject-symbol" aria-hidden="true">▤</span><span className="subject-copy"><strong>{subject.name}</strong><small>Rina Anggraini · Tahun ajaran 2025/2026</small></span><span className="subject-class">{className(subject.classId)}</span><button className="row-link" onClick={() => editSubject(subject.id)}>Ubah</button><button className="row-link" onClick={() => deleteSubject(subject.id)}>Hapus</button></div>) : <EmptyMessage message="Belum ada mata pelajaran. Tambahkan mapel pada kelas."/>}</div></section></div></section>}
 
-      {page === 'laporan' && <section className="page-view"><PageHeading eyebrow="REKAPITULASI" title="Laporan nilai" description="Tinjau dan unduh rekap nilai per kelas dan mata pelajaran."><button className="button button-dark" onClick={exportCsv}>Unduh Excel (CSV)</button></PageHeading><section className="content-panel"><div className="filter-bar"><label className="field-label">Kelas<select value={reportClass} onChange={(event) => { setReportClass(event.target.value); setReportSubject('all') }}><option value="all">Semua kelas</option>{store.classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="field-label">Mata pelajaran<select value={reportSubject} onChange={(event) => setReportSubject(event.target.value)}><option value="all">Semua mata pelajaran</option>{store.subjects.filter((subject) => reportClass === 'all' || subject.classId === reportClass).map((subject) => <option key={subject.id} value={subject.id}>{subject.name}</option>)}</select></label><SearchInput value={query} onChange={setQuery}/></div><div className="table-scroll"><table><thead><tr><th>NIS</th><th>NAMA SISWA</th><th>TUGAS</th><th>UTS</th><th>UAS</th><th>KEHADIRAN</th><th>NILAI AKHIR</th><th>PREDIKAT</th></tr></thead><tbody>{reportRows.length ? reportRows.map(({ student, record, score, subject }) => <tr key={`${student.id}:${subject.id}`}><td>{student.nis}</td><td><StudentCell name={student.name} nis={className(student.classId)}/></td><td>{record.assignment ?? '-'}</td><td>{record.midterm ?? '-'}</td><td>{record.final ?? '-'}</td><td>{record.attendance ?? '-'}</td><td>{score === null ? 'Belum lengkap' : formatScore(score)}</td><td>{score === null ? '-' : <GradeMark score={score}/>}</td></tr>) : <EmptyRow colSpan={8} message="Tidak ada data untuk filter tersebut."/>}</tbody></table></div><div className="table-bottom"><span>{reportRows.length} rekap · {reportRows.filter((row) => row.score !== null).length} nilai lengkap</span><span>Rata-rata hanya memakai nilai lengkap.</span></div></section></section>}
+      {page === 'laporan' && <section className="page-view"><PageHeading eyebrow="REKAPITULASI" title="Laporan nilai" description="Tinjau dan unduh rekap nilai per kelas dan mata pelajaran."><button className="button button-dark" onClick={exportCsv}>Unduh Excel (CSV)</button></PageHeading><section className="content-panel"><div className="filter-bar"><label className="field-label">Kelas<select value={reportClass} onChange={(event) => { setReportClass(event.target.value); setReportSubject('all') }}><option value="all">Semua kelas</option>{store.classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="field-label">Mata pelajaran<select value={reportSubject} onChange={(event) => setReportSubject(event.target.value)}><option value="all">Semua mata pelajaran</option>{store.subjects.filter((subject) => reportClass === 'all' || subject.classId === reportClass).map((subject) => <option key={subject.id} value={subject.id}>{subject.name}</option>)}</select></label><SearchInput value={query} onChange={setQuery}/></div><div className="table-scroll"><table><thead><tr><th>NIS</th><th>NAMA SISWA</th><th>TUGAS</th><th>ULANGAN HARIAN</th><th>UTS</th><th>UAS</th><th>KEHADIRAN</th><th>NILAI AKHIR</th><th>PREDIKAT</th></tr></thead><tbody>{reportRows.length ? reportRows.map(({ student, record, score, subject }) => <tr key={`${student.id}:${subject.id}`}><td>{student.nis}</td><td><StudentCell name={student.name} nis={className(student.classId)}/></td><td>{record.assignment ?? '-'}</td><td>{record.dailyTest ?? '-'}</td><td>{record.midterm ?? '-'}</td><td>{record.final ?? '-'}</td><td>{record.attendance ?? '-'}</td><td>{score === null ? 'Belum lengkap' : formatScore(score)}</td><td>{score === null ? '-' : <GradeMark score={score}/>}</td></tr>) : <EmptyRow colSpan={9} message="Tidak ada data untuk filter tersebut."/>}</tbody></table></div><div className="table-bottom"><span>{reportRows.length} rekap · {reportRows.filter((row) => row.score !== null).length} nilai lengkap</span><span>Rata-rata hanya memakai nilai lengkap.</span></div></section></section>}
+      {assessmentStudentId && activeSubject && <AssessmentDialog student={store.students.find((item) => item.id === assessmentStudentId)!} subjectId={subjectId} period={period} weights={activeSubject.weights} grade={store.grades[gradeKey(assessmentStudentId, subjectId, period)] ?? {}} assessments={store.assessments.filter((item) => item.studentId === assessmentStudentId && item.subjectId === subjectId && item.period === period)} onClose={() => setAssessmentStudentId(null)} onSave={saveAssessment} onDelete={deleteAssessment} onGradeChange={(key, value) => updateGrade(assessmentStudentId, key, value)}/>}
       {studentDialog && <StudentFormDialog draft={studentDraft} classes={store.classes} onDraft={setStudentDraft} onClose={() => setStudentDialog(false)} onSubmit={saveStudent}/>}
     </main>
     {toast && <div className="toast show" role="status" aria-live="polite">{toast}</div>}
@@ -493,8 +547,25 @@ function GradeMark({ score }: { score: number }) {
 }
 
 function scoreLabel(key: ScoreKey) {
-  const labels: Record<ScoreKey, string> = { assignment: 'Tugas', midterm: 'UTS', final: 'UAS', attendance: 'Kehadiran' }
+  const labels: Record<ScoreKey, string> = { assignment: 'Tugas', dailyTest: 'Ulangan Harian', midterm: 'UTS', final: 'UAS', attendance: 'Kehadiran' }
   return labels[key]
+}
+
+function AssessmentDialog({ student, subjectId, period, weights, grade, assessments, onClose, onSave, onDelete, onGradeChange }: { student: Store['students'][number]; subjectId: string; period: string; weights: Weights; grade: GradeRecord; assessments: AssessmentRecord[]; onClose: () => void; onSave: (item: Omit<AssessmentRecord, 'id'> & { id?: string }) => void; onDelete: (id: string) => void; onGradeChange: (key: ScoreKey, value: string) => void }) {
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [onClose])
+  const groups = [
+    { category: 'chapter_assignment' as const, title: 'Tugas per Bab', labels: ['Tugas per Bab 1', 'Tugas per Bab 2', 'Tugas per Bab 3'] },
+    { category: 'daily_test' as const, title: 'Ulangan Harian', labels: ['Ulangan Harian 1', 'Ulangan Harian 2', 'Ulangan Harian 3'] },
+  ]
+  const averages = calculateGradeComponents(grade, assessments)
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="assessment-dialog" role="dialog" aria-modal="true" aria-labelledby="assessment-dialog-title"><header className="dialog-head"><div><p className="eyebrow">ASESMEN SISWA</p><h2 id="assessment-dialog-title">{student.name}</h2></div><button type="button" className="dialog-close" onClick={onClose} aria-label="Tutup asesmen">×</button></header><p className="assessment-period">{period}</p>{groups.map(({ category, title, labels }) => <section className="assessment-group" key={category}><h3>{title}</h3><div className="assessment-cards">{labels.map((label) => {
+    const item = assessments.find((assessment) => assessment.category === category && assessment.label === label)
+    return <label className="assessment-card" key={label}><span>{label}</span><input aria-label={`${label}, ${student.name}`} type="number" min="0" max="100" step="0.01" value={item?.score ?? ''} placeholder="Nilai 0–100" onChange={(event) => { const raw = event.target.value; if (!isValidScore(raw)) return; onSave({ ...(item ?? {}), studentId: student.id, subjectId, period, category, label, score: raw === '' ? null : Number(raw) }) }}/>{item && <button type="button" className="row-link" onClick={() => onDelete(item.id)}>Hapus</button>}</label>
+  })}</div></section>)}<section className="assessment-group"><h3>Nilai ujian dan kehadiran</h3><div className="assessment-cards single-assessment-grid">{(['midterm', 'final', 'attendance'] as const).map((key) => <label className="assessment-card" key={key}><span>{scoreLabel(key)}</span><input aria-label={`${scoreLabel(key)}, ${student.name}`} type="number" min="0" max="100" step="0.01" value={grade[key] ?? ''} placeholder="Nilai 0–100" onChange={(event) => { if (isValidScore(event.target.value)) onGradeChange(key, event.target.value) }}/><small>Bobot {weights[key]}%</small></label>)}</div></section><div className="assessment-summary"><span>Rata-rata Tugas: <strong>{formatScore(averages.assignment ?? null)}</strong></span><span>Rata-rata Ulangan Harian: <strong>{formatScore(averages.dailyTest ?? null)}</strong></span><span>Nilai akhir: <strong>{formatScore(calculateFinal(grade, weights, assessments))}</strong></span></div><footer className="dialog-actions"><button type="button" className="button button-dark" onClick={onClose}>Selesai</button></footer></section></div>
 }
 
 export default App

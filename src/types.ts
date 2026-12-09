@@ -1,7 +1,17 @@
 export type Page = 'dashboard' | 'nilai' | 'siswa' | 'kelas' | 'laporan'
-export type ScoreKey = 'assignment' | 'midterm' | 'final' | 'attendance'
+export type ScoreKey = 'assignment' | 'dailyTest' | 'midterm' | 'final' | 'attendance'
 export type Weights = Record<ScoreKey, number>
 export type GradeRecord = Partial<Record<ScoreKey, number | null>>
+export type AssessmentCategory = 'chapter_assignment' | 'daily_test'
+export interface AssessmentRecord {
+  id: string
+  studentId: string
+  subjectId: string
+  period: string
+  category: AssessmentCategory
+  label: string
+  score: number | null
+}
 
 export interface SchoolClass {
   id: string
@@ -31,6 +41,7 @@ export interface Store {
   subjects: Subject[]
   students: Student[]
   grades: Record<string, GradeRecord>
+  assessments: AssessmentRecord[]
 }
 
 export interface AuthUser {
