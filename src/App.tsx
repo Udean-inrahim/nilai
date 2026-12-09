@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { calculateFinal, calculateGradeComponents, defaultWeights, formatScore, isValidScore, predicate, rankStudents, scoreKeys } from './lib/grade'
+import { findClassByName, gradeLevelForClass } from './lib/student-class'
 import { apiRequest, getSession, saveSession } from './lib/api'
 import type { AssessmentRecord, AuthSession, GradeRecord, Page, ScoreKey, Store, Subject, Weights } from './types'
 
@@ -309,24 +310,37 @@ function App() {
   function openStudentForm(studentId = '') {
     const student = store.students.find((item) => item.id === studentId)
     const validClassId = store.classes.some((item) => item.id === classId) ? classId : store.classes[0]?.id ?? ''
-    setStudentDraft(student ? { id: student.id, name: student.name, nis: student.nis, classId: student.classId, gender: student.gender, status: student.status } : { id: '', name: '', nis: '', classId: validClassId, gender: 'Perempuan', status: 'Aktif' })
+    setStudentDraft(student ? { id: student.id, name: student.name, nis: student.nis, classId: store.classes.find((item) => item.id === student.classId)?.name ?? '', gender: student.gender, status: student.status } : { id: '', name: '', nis: '', classId: store.classes.find((item) => item.id === validClassId)?.name ?? '', gender: 'Perempuan', status: 'Aktif' })
     setStudentDialog(true)
   }
 
   async function saveStudent(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const draft = { ...studentDraft, name: studentDraft.name.trim(), nis: studentDraft.nis.trim() }
+    const draft = { ...studentDraft, name: studentDraft.name.trim(), nis: studentDraft.nis.trim(), classId: studentDraft.classId.trim() }
     if (store.students.some((student) => student.id !== draft.id && student.nis.toLowerCase() === draft.nis.toLowerCase())) { setToast('NIS sudah digunakan siswa lain.'); return }
+    if (!draft.classId) { setToast('Isi nama kelas terlebih dahulu.'); return }
     try {
+      let targetClass = findClassByName(store.classes, draft.classId)
+      if (!targetClass && draft.id) { setToast('Pilih kelas yang tersedia saat mengubah siswa.'); return }
       if (apiEnabled && session) {
+        if (!targetClass) {
+          const { data } = await apiRequest<{ data: { id: string; name: string; gradeLevel: string; academicYear: string } }>('/classes', { method: 'POST', body: JSON.stringify({ name: draft.classId, gradeLevel: gradeLevelForClass(draft.classId), academicYear: '2025/2026' }) })
+          targetClass = { id: data.id, name: data.name }
+          setStore((current) => ({ ...current, classes: [...current.classes, { id: data.id, name: data.name, grade: data.gradeLevel, year: data.academicYear }] }))
+        }
         const path = draft.id ? `/students/${draft.id}` : '/students'
-        if (!store.classes.some((item) => item.id === draft.classId)) { setToast('Pilih kelas yang tersedia sebelum menyimpan siswa.'); return }
-        const result = await apiRequest<{ data: Store['students'][number] }>(path, { method: draft.id ? 'PUT' : 'POST', body: JSON.stringify({ name: draft.name, nis: draft.nis, classId: draft.classId, gender: draft.gender, status: draft.status }) })
+        const result = await apiRequest<{ data: Store['students'][number] }>(path, { method: draft.id ? 'PUT' : 'POST', body: JSON.stringify({ name: draft.name, nis: draft.nis, classId: targetClass.id, gender: draft.gender, status: draft.status }) })
         setStore((current) => ({ ...current, students: draft.id ? current.students.map((student) => student.id === draft.id ? result.data : student) : [...current.students, result.data] }))
       } else if (draft.id) {
-        setStore((current) => ({ ...current, students: current.students.map((student) => student.id === draft.id ? { ...student, ...draft } : student) }))
+        if (!targetClass) return
+        const targetClassId = targetClass.id
+        setStore((current) => ({ ...current, students: current.students.map((student) => student.id === draft.id ? { ...student, ...draft, classId: targetClassId } : student) }))
       } else {
-        setStore((current) => ({ ...current, students: [...current.students, { ...draft, id: crypto.randomUUID() }] }))
+        if (!targetClass) {
+          targetClass = { id: crypto.randomUUID(), name: draft.classId }
+          setStore((current) => ({ ...current, classes: [...current.classes, { id: targetClass!.id, name: targetClass!.name, grade: gradeLevelForClass(draft.classId), year: '2025/2026' }] }))
+        }
+        setStore((current) => ({ ...current, students: [...current.students, { ...draft, classId: targetClass!.id, id: crypto.randomUUID() }] }))
       }
       setStudentDialog(false)
       setToast(draft.id ? 'Data siswa diperbarui.' : 'Siswa ditambahkan.')
@@ -339,7 +353,7 @@ function App() {
     const name = prompt('Nama kelas, contoh X-4')?.trim()
     if (!name) return
     if (store.classes.some((item) => item.name.toLowerCase() === name.toLowerCase())) { setToast('Nama kelas sudah ada.'); return }
-    const grade = name.match(/^(X{1,3})/i)?.[1]?.toUpperCase() ?? 'X'
+    const grade = gradeLevelForClass(name)
     if (apiEnabled && session) {
       void apiRequest<{ data: { id: string; name: string; gradeLevel: string; academicYear: string } }>('/classes', { method: 'POST', body: JSON.stringify({ name, gradeLevel: grade, academicYear: '2025/2026' }) }).then(({ data }) => { setStore((current) => ({ ...current, classes: [...current.classes, { id: data.id, name: data.name, grade: data.gradeLevel, year: data.academicYear }] })); setToast('Kelas ditambahkan.') }).catch((error) => setToast(error instanceof Error ? error.message : 'Kelas gagal disimpan.'))
       return
@@ -530,7 +544,7 @@ function StudentFormDialog({ draft, classes, onDraft, onClose, onSubmit }: { dra
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [onClose])
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="form-dialog" role="dialog" aria-modal="true" aria-labelledby="student-dialog-title"><form onSubmit={onSubmit}><div className="dialog-head"><div><p className="eyebrow">DATA SISWA</p><h2 id="student-dialog-title">{draft.id ? 'Ubah data siswa' : 'Tambah siswa'}</h2></div><button type="button" className="dialog-close" onClick={onClose} aria-label="Tutup">×</button></div><label>NIS<input autoFocus required maxLength={30} value={draft.nis} onChange={(event) => onDraft({ ...draft, nis: event.target.value })}/></label><label>Nama lengkap<input required maxLength={120} value={draft.name} onChange={(event) => onDraft({ ...draft, name: event.target.value })}/></label><div className="dialog-row"><label>Kelas<select required value={draft.classId} onChange={(event) => onDraft({ ...draft, classId: event.target.value })}>{classes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label>Jenis kelamin<select value={draft.gender} onChange={(event) => onDraft({ ...draft, gender: event.target.value })}><option value="Perempuan">Perempuan</option><option value="Laki-laki">Laki-laki</option></select></label></div><label>Status<select value={draft.status} onChange={(event) => onDraft({ ...draft, status: event.target.value })}><option value="Aktif">Aktif</option><option value="Nonaktif">Nonaktif</option></select></label><div className="dialog-actions"><button className="button button-light" type="button" onClick={onClose}>Batal</button><button className="button button-dark" type="submit">Simpan siswa</button></div></form></section></div>
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="form-dialog" role="dialog" aria-modal="true" aria-labelledby="student-dialog-title"><form onSubmit={onSubmit}><div className="dialog-head"><div><p className="eyebrow">DATA SISWA</p><h2 id="student-dialog-title">{draft.id ? 'Ubah data siswa' : 'Tambah siswa'}</h2></div><button type="button" className="dialog-close" onClick={onClose} aria-label="Tutup">×</button></div><label>NIS<input autoFocus required maxLength={30} value={draft.nis} onChange={(event) => onDraft({ ...draft, nis: event.target.value })}/></label><label>Nama lengkap<input required maxLength={120} value={draft.name} onChange={(event) => onDraft({ ...draft, name: event.target.value })}/></label><div className="dialog-row"><label>Kelas<input required maxLength={40} list="student-class-options" placeholder="Contoh: X-2" value={draft.classId} onChange={(event) => onDraft({ ...draft, classId: event.target.value })}/><datalist id="student-class-options">{classes.map((item) => <option key={item.id} value={item.name}/>)}</datalist></label><label>Jenis kelamin<select value={draft.gender} onChange={(event) => onDraft({ ...draft, gender: event.target.value })}><option value="Perempuan">Perempuan</option><option value="Laki-laki">Laki-laki</option></select></label></div><label>Status<select value={draft.status} onChange={(event) => onDraft({ ...draft, status: event.target.value })}><option value="Aktif">Aktif</option><option value="Nonaktif">Nonaktif</option></select></label><div className="dialog-actions"><button className="button button-light" type="button" onClick={onClose}>Batal</button><button className="button button-dark" type="submit">Simpan siswa</button></div></form></section></div>
 }
 
 function EmptyRow({ colSpan, message }: { colSpan: number; message: string }) {
